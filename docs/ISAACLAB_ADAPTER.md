@@ -64,11 +64,6 @@ camera = MadronaTiledCameraCfg(
 )
 ```
 
-## Testing
-
-gigastrap's `scripts/isaaclab/madrona_geometry_extraction.py --headless` checks geometry
-extraction on its orient-cube task (no Madrona required).
-
 ## Limitations
 
 - Only RGB and depth output (no segmentation, normals, etc.)

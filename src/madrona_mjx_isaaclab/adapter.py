@@ -502,11 +502,9 @@ class SceneToMadronaAdapter:
             geometries.extend(body_geometries)
 
         for name, rigid_obj in self._scene_rigid_objects().items():
-            obj_geom = self._extract_rigid_object_geometry(
-                name, rigid_obj, env_idx=env_idx
+            geometries.extend(
+                self._extract_rigid_object_geometry(name, rigid_obj, env_idx=env_idx)
             )
-            if obj_geom is not None:
-                geometries.append(obj_geom)
 
         if self._ingest_stage_meshes:
             static_geoms = self._ingest_usd_stage_meshes(env_idx)
@@ -541,11 +539,9 @@ class SceneToMadronaAdapter:
                 geometries.extend(body_geometries)
 
             for name, rigid_obj in self._scene_rigid_objects().items():
-                obj_geom = self._extract_rigid_object_geometry(
-                    name, rigid_obj, env_idx=env_idx
+                geometries.extend(
+                    self._extract_rigid_object_geometry(name, rigid_obj, env_idx=env_idx)
                 )
-                if obj_geom is not None:
-                    geometries.append(obj_geom)
 
             if self._ingest_stage_meshes:
                 static_geoms = self._ingest_usd_stage_meshes(env_idx)
@@ -922,10 +918,9 @@ class SceneToMadronaAdapter:
         self._articulation_body_counts[name] = len(body_entries)
 
         for body_prim, known_body_idx in body_entries:
-            geom = self._extract_prim_geometry(
+            for geom in self._extract_body_geometries(
                 body_prim, apply_world_scale=apply_world_scale
-            )
-            if geom is not None:
+            ):
                 # Get body name from USD prim path (last component)
                 usd_body_name = body_prim.GetName()
 
@@ -982,8 +977,8 @@ class SceneToMadronaAdapter:
 
     def _extract_rigid_object_geometry(
         self, name: str, rigid_obj, env_idx: int = 0
-    ) -> SingleGeometry | None:
-        """Extract geometry for a rigid object."""
+    ) -> list[SingleGeometry]:
+        """Extract geometry for a rigid object (one geom per visual mesh / material)."""
         # Try to get actual prim path from physx view first
         prim_path = self._get_prim_path_from_physx_view(rigid_obj, env_idx)
         if prim_path is None:
@@ -992,12 +987,12 @@ class SceneToMadronaAdapter:
 
         stage = self._get_stage()
         if stage is None:
-            return None
+            return []
 
         prim = stage.GetPrimAtPath(prim_path)
         if not prim.IsValid():
             print(f"Warning: Could not find rigid object prim at {prim_path}")
-            return None
+            return []
 
         # Get the world-space scale from the full transform hierarchy.
         # For instanceable USD assets the scale may live on the instance Xform rather
@@ -1021,9 +1016,8 @@ class SceneToMadronaAdapter:
         else:
             effective_scale = world_scale
 
-        geom = self._extract_prim_geometry(prim, apply_world_scale=effective_scale)
-        if geom is not None:
-
+        geoms = self._extract_body_geometries(prim, apply_world_scale=effective_scale)
+        for _ in geoms:
             self._geom_mappings.append(
                 GeomMapping(
                     asset_type="rigid_object",
@@ -1031,10 +1025,11 @@ class SceneToMadronaAdapter:
                     body_index=0,
                 )
             )
+        if geoms:
             self._rigid_asset_scales[name] = effective_scale
-            self._asset_geometry_templates[name] = [self._copy_geometry(geom)]
+            self._asset_geometry_templates[name] = [self._copy_geometry(g) for g in geoms]
 
-        return geom
+        return geoms
 
     def _ingest_usd_stage_meshes(self, env_idx: int) -> list[SingleGeometry]:
         """Ingest static USD meshes not covered by articulations or rigid objects.
@@ -1086,26 +1081,28 @@ class SceneToMadronaAdapter:
         poses_this_env: list[tuple[np.ndarray, np.ndarray]] = []
         geometries: list[SingleGeometry] = []
 
+        mesh_adapter = GeometryAdapterFactory.create(
+            "Mesh", max_texture_size=self._max_texture_size
+        )
         for record in records:
-            geom = self._extract_prim_geometry(
-                record.prim,
-                apply_world_scale=record.scale_world.astype(np.float32),
-            )
-            if geom is None:
-                continue
-
+            # The record pose is the mesh prim's full world transform, so keep the
+            # points in the mesh frame and bake only the world scale (Madrona poses
+            # carry no scale).
             pos_local = (record.pos_world - env_origin_np).astype(np.float32)
             quat = record.quat_world_wxyz.astype(np.float32)
-
-            poses_this_env.append((pos_local, quat))
-            geometries.append(geom)
-            self._geom_mappings.append(
-                GeomMapping(
-                    asset_type="static_usd",
-                    asset_name=str(record.prim.GetPath()),
-                    body_index=0,
+            for geom in mesh_adapter.extract_all(record.prim, apply_local_xform=False):
+                geom.vertices = (
+                    geom.vertices * record.scale_world.astype(np.float32)
+                ).astype(np.float32)
+                poses_this_env.append((pos_local, quat))
+                geometries.append(geom)
+                self._geom_mappings.append(
+                    GeomMapping(
+                        asset_type="static_usd",
+                        asset_name=str(record.prim.GetPath()),
+                        body_index=0,
+                    )
                 )
-            )
 
         self._static_geom_local_poses[env_idx] = poses_this_env
         print(
@@ -1192,6 +1189,94 @@ class SceneToMadronaAdapter:
             return [(root_prim, 0)]
 
         return []
+
+    @staticmethod
+    def _visual_gprims(root_prim) -> list:
+        """Visible Mesh/Cube/Sphere prims under ``root_prim``, through instance proxies.
+
+        Skips collision-named subtrees, guide/proxy purposes, invisible prims and the
+        subtrees of nested rigid bodies (they get their own pose).
+        """
+        from pxr import Usd, UsdGeom, UsdPhysics
+
+        gprims = []
+        prim_range = iter(
+            Usd.PrimRange(root_prim, Usd.TraverseInstanceProxies(Usd.PrimDefaultPredicate))
+        )
+        for prim in prim_range:
+            if prim != root_prim and prim.HasAPI(UsdPhysics.RigidBodyAPI):
+                prim_range.PruneChildren()
+                continue
+            if "collision" in prim.GetName().lower():
+                prim_range.PruneChildren()
+                continue
+            imageable = UsdGeom.Imageable(prim)
+            if imageable and (
+                imageable.ComputeVisibility() == UsdGeom.Tokens.invisible
+                or imageable.ComputePurpose() in ("guide", "proxy")
+            ):
+                prim_range.PruneChildren()
+                continue
+            if prim.IsA(UsdGeom.Mesh) or prim.IsA(UsdGeom.Cube) or prim.IsA(UsdGeom.Sphere):
+                gprims.append(prim)
+        return gprims
+
+    def _extract_body_geometries(
+        self, body_prim, apply_world_scale: np.ndarray | None = None
+    ) -> list[SingleGeometry]:
+        """Every visual mesh of one body (articulation link or rigid object), one geom
+        per mesh and per GeomSubset material, in the body frame.
+
+        A body with a single visual mesh and no GeomSubsets keeps the original
+        single-mesh path (``_extract_prim_geometry``) unchanged. Otherwise each mesh is
+        placed by its transform relative to the body (intermediate Xforms included),
+        then scaled by ``apply_world_scale`` when given, matching the single-mesh path
+        for a mesh directly under the body. The single-mesh path returned only the
+        first mesh found, so multi-part objects lost every other part.
+        """
+        from pxr import Gf, Usd, UsdGeom, UsdShade
+
+        gprims = self._visual_gprims(body_prim)
+        has_subsets = any(
+            p.IsA(UsdGeom.Mesh) and UsdShade.MaterialBindingAPI(p).GetMaterialBindSubsets()
+            for p in gprims
+        )
+        if len(gprims) <= 1 and not has_subsets:
+            geom = self._extract_prim_geometry(body_prim, apply_world_scale=apply_world_scale)
+            return [geom] if geom is not None else []
+
+        time = Usd.TimeCode.Default()
+        body_inv = UsdGeom.Xformable(body_prim).ComputeLocalToWorldTransform(time).GetInverse()
+        mesh_adapter = GeometryAdapterFactory.create(
+            "Mesh", max_texture_size=self._max_texture_size
+        )
+        geometries: list[SingleGeometry] = []
+        for prim in gprims:
+            is_body = prim == body_prim
+            if prim.IsA(UsdGeom.Mesh):
+                geoms = mesh_adapter.extract_all(prim, apply_local_xform=not is_body)
+            else:
+                adapter = GeometryAdapterFactory.create(prim.GetTypeName())
+                geom = adapter.extract(prim) if adapter else None
+                geoms = [geom] if geom is not None else []
+            if is_body:
+                rel = Gf.Matrix4d(1.0)
+            else:
+                parent_xf = UsdGeom.Xformable(prim.GetParent()).ComputeLocalToWorldTransform(time)
+                rel = parent_xf * body_inv
+            m = np.array(rel, dtype=np.float64)
+            normal_m = np.linalg.inv(m[:3, :3]).T
+            for geom in geoms:
+                verts = geom.vertices.astype(np.float64) @ m[:3, :3] + m[3, :3]
+                if apply_world_scale is not None:
+                    verts = verts * np.asarray(apply_world_scale, dtype=np.float64)
+                normals = geom.normals.astype(np.float64) @ normal_m
+                norms = np.linalg.norm(normals, axis=1, keepdims=True)
+                norms[norms == 0] = 1.0
+                geom.vertices = verts.astype(np.float32)
+                geom.normals = (normals / norms).astype(np.float32)
+                geometries.append(geom)
+        return geometries
 
     def _extract_prim_geometry(
         self, prim, depth: int = 0, apply_world_scale: np.ndarray | None = None

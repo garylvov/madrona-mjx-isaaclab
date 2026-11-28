@@ -29,11 +29,81 @@ Converts USD geometry to Madrona's expected format (vertices, normals, indices).
 
 from __future__ import annotations
 
+import hashlib
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+
+# MDL surface inputs that carry the base colour texture / constant, in lookup order:
+# OmniPBR (diffuse_*), OmniSurface (diffuse_reflection_*), then generic base/albedo names.
+_MDL_TEXTURE_INPUTS = (
+    "diffuse_texture",
+    "diffuse_reflection_color_image",
+    "base_color_texture",
+    "albedo_texture",
+)
+_MDL_COLOR_INPUTS = (
+    "diffuse_color_constant",
+    "diffuse_reflection_color",
+    "base_color",
+)
+_DEFAULT_UV_NAMES = ("st", "UVMap", "uv")
+
+
+def _input_value(inp):
+    """Authored value of a shader input, followed through material interface connections.
+
+    ``UsdShade.Input.Get()`` returns None when the input is connected to a Material
+    interface input (a common authoring pattern), so read the value-producing attribute.
+    Returns None when the input is driven by another shader node's output.
+    """
+    if not inp:
+        return None
+    try:
+        for attr in inp.GetValueProducingAttributes():
+            if attr.GetName().startswith("outputs:"):
+                return None
+            value = attr.Get()
+            if value is not None:
+                return value
+    except Exception:
+        pass
+    return inp.Get()
+
+
+def _upstream_node(inp):
+    """Shader node whose output drives ``inp`` (through interface connections), or None."""
+    from pxr import UsdShade
+
+    if not inp:
+        return None
+    try:
+        for attr in inp.GetValueProducingAttributes():
+            if attr.GetName().startswith("outputs:"):
+                node = UsdShade.Shader(attr.GetPrim())
+                return node if node and node.GetPrim().IsValid() else None
+    except Exception:
+        pass
+    return None
+
+
+def _shader_id(shader) -> str | None:
+    attr = shader.GetPrim().GetAttribute("info:id")
+    return attr.Get() if attr else None
+
+
+def _apply_uv_transform(uvs: np.ndarray, transform) -> np.ndarray:
+    """Scale, rotate (degrees, counter-clockwise) then translate uvs, as OmniPBR's
+    texture_scale/texture_rotate/texture_translate and UsdTransform2d do."""
+    scale, rotation_deg, translation = transform
+    out = uvs * np.asarray(scale, dtype=np.float32)
+    if rotation_deg:
+        theta = np.deg2rad(rotation_deg)
+        c, s = np.cos(theta), np.sin(theta)
+        out = out @ np.array([[c, s], [-s, c]], dtype=np.float32)
+    return (out + np.asarray(translation, dtype=np.float32)).astype(np.float32)
 
 
 @dataclass
@@ -121,7 +191,51 @@ class MeshGeometryAdapter(GeometryAdapter):
                 return parent
         return Path.cwd()
 
-    def extract(self, prim) -> SingleGeometry | None:
+    def extract_all(self, prim, apply_local_xform: bool = True) -> list[SingleGeometry]:
+        """One geom per material: a mesh with materialBind GeomSubsets is split per
+        subset (each with the subset's bound material), plus one geom for the faces in
+        no subset (the mesh's own material). Without subsets this is ``[extract(prim)]``.
+        """
+        from pxr import UsdGeom, UsdShade
+
+        subsets = UsdShade.MaterialBindingAPI(prim).GetMaterialBindSubsets()
+        if not subsets:
+            geom = self.extract(prim, apply_local_xform)
+            return [geom] if geom is not None else []
+        counts = UsdGeom.Mesh(prim).GetFaceVertexCountsAttr().Get()
+        num_faces = len(counts) if counts is not None else 0
+        owner = np.full(num_faces, -1, dtype=np.int64)
+        for i, subset in enumerate(subsets):
+            idx = np.asarray(subset.GetIndicesAttr().Get() or [], dtype=np.int64)
+            owner[idx[(idx >= 0) & (idx < num_faces)]] = i
+        groups = [(subset.GetPrim(), owner == i) for i, subset in enumerate(subsets)]
+        groups.append((prim, owner == -1))
+        geoms = []
+        for material_prim, mask in groups:
+            if not mask.any():
+                continue
+            geom = self.extract(
+                prim, apply_local_xform, face_mask=mask, material_prim=material_prim
+            )
+            if geom is not None:
+                geoms.append(geom)
+        return geoms
+
+    def extract(
+        self,
+        prim,
+        apply_local_xform: bool = True,
+        face_mask: np.ndarray | None = None,
+        material_prim=None,
+    ) -> SingleGeometry | None:
+        """Mesh geometry with the prim's own local transform baked into the vertices.
+
+        ``apply_local_xform=False`` keeps the points in the mesh prim's frame, for
+        callers that pose the geom with the mesh prim's full world transform (static
+        stage meshes); baking the local transform there applied it twice.
+        ``face_mask`` keeps only those faces and ``material_prim`` (a GeomSubset) is
+        where the material binding is read; see ``extract_all``.
+        """
         from pxr import Gf, UsdGeom
 
         mesh = UsdGeom.Mesh(prim)
@@ -131,6 +245,8 @@ class MeshGeometryAdapter(GeometryAdapter):
             return None
 
         points = np.array(points_attr.Get(), dtype=np.float32)
+        if not apply_local_xform:
+            return self._extract_from_points(prim, mesh, points, face_mask, material_prim)
 
         # Apply FULL local-to-parent transform to get correctly positioned vertices
         # This is critical: mesh vertices need to be in body-local coordinates,
@@ -171,7 +287,12 @@ class MeshGeometryAdapter(GeometryAdapter):
 
         # Finally translate
         points = points + trans_np
+        return self._extract_from_points(prim, mesh, points, face_mask, material_prim)
 
+    def _extract_from_points(
+        self, prim, mesh, points: np.ndarray, face_mask=None, material_prim=None
+    ) -> SingleGeometry | None:
+        binding_prim = material_prim if material_prim is not None else prim
         face_counts_attr = mesh.GetFaceVertexCountsAttr()
         face_indices_attr = mesh.GetFaceVertexIndicesAttr()
 
@@ -183,9 +304,19 @@ class MeshGeometryAdapter(GeometryAdapter):
 
         # Check for face-varying UVs BEFORE triangulation
         # If face-varying, we need to expand vertices to match UV layout
+        uv_name, uv_transform = self._material_uv_binding(binding_prim)
         uvs, is_face_varying = self._extract_uvs_with_interp(
-            mesh, len(points), face_vertex_indices
+            mesh, len(points), face_vertex_indices, preferred=uv_name
         )
+        if face_mask is not None:
+            # Keep the selected faces; face-varying uvs follow their face-vertices.
+            face_vertex_mask = np.repeat(face_mask, face_vertex_counts)
+            face_vertex_indices = face_vertex_indices[face_vertex_mask]
+            face_vertex_counts = face_vertex_counts[face_mask]
+            if is_face_varying and uvs is not None:
+                uvs = uvs[face_vertex_mask]
+        if uvs is not None and uv_transform is not None:
+            uvs = _apply_uv_transform(uvs, uv_transform)
 
         if is_face_varying and uvs is not None:
             from madrona_mjx_isaaclab.mesh_decimation.core import expand_face_varying
@@ -208,8 +339,8 @@ class MeshGeometryAdapter(GeometryAdapter):
             normals = self._compute_normals(points, indices)
 
         # Extract color and texture
-        color = self._extract_color(prim)
-        texture = self._extract_texture(prim)
+        color = self._extract_color(prim, material_prim=material_prim)
+        texture = self._extract_texture(binding_prim)
 
         return SingleGeometry(
             vertices=points,
@@ -221,22 +352,42 @@ class MeshGeometryAdapter(GeometryAdapter):
         )
 
     def _extract_uvs_with_interp(
-        self, mesh, num_verts: int, face_indices: np.ndarray = None
+        self,
+        mesh,
+        num_verts: int,
+        face_indices: np.ndarray = None,
+        preferred: str | None = None,
     ) -> tuple[np.ndarray | None, bool]:
         """Extract UV coordinates from mesh primvars with interpolation info.
+
+        Tries the uv set the bound material reads (``preferred``), then the common
+        names, then any other texCoord2f/float2 primvar. Indexed primvars are
+        flattened (``Get()`` alone returns only the unique values).
 
         Returns:
             tuple of (uvs, is_face_varying)
             - uvs: UV coordinates array or None
             - is_face_varying: True if UVs are face-varying (per face-vertex)
         """
-        from pxr import UsdGeom
+        from pxr import Sdf, UsdGeom
 
-        # Try common UV primvar names
-        for uv_name in ["st", "UVMap", "uv"]:
-            primvar = UsdGeom.PrimvarsAPI(mesh.GetPrim()).GetPrimvar(uv_name)
+        api = UsdGeom.PrimvarsAPI(mesh.GetPrim())
+        names = [n for n in (preferred, *_DEFAULT_UV_NAMES) if n]
+        uv_types = (Sdf.ValueTypeNames.TexCoord2fArray, Sdf.ValueTypeNames.Float2Array)
+        names += sorted(
+            pv.GetPrimvarName()
+            for pv in api.GetPrimvars()
+            if pv.GetTypeName() in uv_types and pv.GetPrimvarName() not in names
+        )
+        for uv_name in names:
+            primvar = api.GetPrimvar(uv_name)
             if primvar and primvar.HasValue():
-                uvs = np.array(primvar.Get(), dtype=np.float32)
+                flat = primvar.ComputeFlattened()
+                if flat is None or len(flat) == 0:
+                    continue
+                uvs = np.array(flat, dtype=np.float32)
+                if uvs.ndim != 2 or uvs.shape[1] != 2:
+                    continue
                 interp = primvar.GetInterpolation()
 
                 if len(uvs) == num_verts:
@@ -290,8 +441,8 @@ class MeshGeometryAdapter(GeometryAdapter):
             # flat grey in Madrona).
             input_names = {inp.GetBaseName() for inp in shader.GetInputs()}
             if "diffuseColor" not in input_names and input_names & {
-                "diffuse_texture",
-                "diffuse_color_constant",
+                *_MDL_TEXTURE_INPUTS,
+                *_MDL_COLOR_INPUTS,
             }:
                 return "mdl"
             if shader_id == "UsdPreviewSurface":
@@ -324,6 +475,53 @@ class MeshGeometryAdapter(GeometryAdapter):
 
         return (None, "unknown")
 
+    def _material_uv_binding(self, prim) -> tuple[str | None, tuple | None]:
+        """(uv primvar name, uv transform) the bound material's base colour texture reads.
+
+        OmniPBR: texture_scale / texture_rotate / texture_translate. UsdPreviewSurface:
+        the UsdTransform2d and UsdPrimvarReader_float2 upstream of the diffuse
+        UsdUVTexture. The transform is (scale, rotation degrees, translation) or None
+        when it is the identity. Projection modes (project_uvw, world space) are not
+        modelled.
+        """
+        from pxr import UsdShade
+
+        try:
+            material = UsdShade.MaterialBindingAPI(prim).ComputeBoundMaterial()[0]
+            if not material:
+                return None, None
+            shader, tag = self._resolve_surface_shader(material)
+            if shader is None:
+                return None, None
+            uv_name = None
+            scale, rotation, translation = (1.0, 1.0), 0.0, (0.0, 0.0)
+            if tag == "mdl":
+                scale = _input_value(shader.GetInput("texture_scale")) or scale
+                rotation = _input_value(shader.GetInput("texture_rotate")) or rotation
+                translation = _input_value(shader.GetInput("texture_translate")) or translation
+            elif tag == "preview":
+                texture_node = _upstream_node(shader.GetInput("diffuseColor"))
+                node = _upstream_node(texture_node.GetInput("st")) if texture_node else None
+                if node is not None and _shader_id(node) == "UsdTransform2d":
+                    scale = _input_value(node.GetInput("scale")) or scale
+                    rotation = _input_value(node.GetInput("rotation")) or rotation
+                    translation = _input_value(node.GetInput("translation")) or translation
+                    node = _upstream_node(node.GetInput("in"))
+                if node is not None and str(_shader_id(node) or "").startswith(
+                    "UsdPrimvarReader"
+                ):
+                    varname = _input_value(node.GetInput("varname"))
+                    uv_name = str(varname) if varname else None
+            scale = (float(scale[0]), float(scale[1]))
+            translation = (float(translation[0]), float(translation[1]))
+            rotation = float(rotation)
+            identity = (
+                scale == (1.0, 1.0) and rotation == 0.0 and translation == (0.0, 0.0)
+            )
+            return uv_name, None if identity else (scale, rotation, translation)
+        except Exception:
+            return None, None
+
     def _extract_texture(self, prim) -> TextureData | None:
         """Extract texture from material binding using shader-graph aware logic."""
         from pxr import Sdf, UsdShade
@@ -338,27 +536,20 @@ class MeshGeometryAdapter(GeometryAdapter):
         shader, tag = self._resolve_surface_shader(material)
 
         if tag == "mdl" and shader is not None:
-            inp = shader.GetInput("diffuse_texture")
-            if inp:
-                value = inp.Get()
-                if isinstance(value, Sdf.AssetPath):
+            for name in _MDL_TEXTURE_INPUTS:
+                value = _input_value(shader.GetInput(name))
+                if isinstance(value, Sdf.AssetPath) and value.path:
                     return self._load_texture(value, shader.GetPrim())
             return None
 
         if tag == "preview" and shader is not None:
-            diffuse_inp = shader.GetInput("diffuseColor")
-            if diffuse_inp:
-                # GetConnectedSources() returns (List[ConnectionSourceInfo], List[Sdf.Path]);
-                # the outer tuple is always truthy, so check the inner connection list.
-                connections, _invalid = diffuse_inp.GetConnectedSources()
-                if connections:
-                    info = connections[0]
-                    upstream_shader = UsdShade.Shader(info.source.GetPrim())
-                    file_inp = upstream_shader.GetInput("file")
-                    if file_inp:
-                        value = file_inp.Get()
-                        if isinstance(value, Sdf.AssetPath):
-                            return self._load_texture(value, upstream_shader.GetPrim())
+            # diffuseColor <- UsdUVTexture.outputs:rgb, possibly through a Material
+            # interface input; read the texture node's file.
+            texture_node = _upstream_node(shader.GetInput("diffuseColor"))
+            if texture_node is not None:
+                value = _input_value(texture_node.GetInput("file"))
+                if isinstance(value, Sdf.AssetPath) and value.path:
+                    return self._load_texture(value, texture_node.GetPrim())
             return None
 
         mat_prim = material.GetPrim()
@@ -626,12 +817,17 @@ class MeshGeometryAdapter(GeometryAdapter):
         norms[norms == 0] = 1
         return (normals / norms).astype(np.float32)
 
-    def _extract_color(self, prim) -> np.ndarray:
-        """Extract display color from prim or material, MDL-aware."""
+    def _extract_color(self, prim, material_prim=None) -> np.ndarray:
+        """Extract display color from prim or material, MDL-aware.
+
+        ``material_prim`` (a GeomSubset) overrides where the binding is read.
+        """
         from pxr import UsdGeom, UsdShade
 
         try:
-            binding_api = UsdShade.MaterialBindingAPI(prim)
+            binding_api = UsdShade.MaterialBindingAPI(
+                material_prim if material_prim is not None else prim
+            )
             result = binding_api.ComputeBoundMaterial()
             material = result[0] if result else None
 
@@ -639,34 +835,30 @@ class MeshGeometryAdapter(GeometryAdapter):
                 shader, tag = self._resolve_surface_shader(material)
 
                 if tag == "mdl" and shader is not None:
-                    inp = shader.GetInput("diffuse_color_constant")
-                    if inp:
-                        value = inp.Get()
-                        if value is not None and hasattr(value, "__len__") and len(value) >= 3:
-                            # OmniPBR rendered diffuse is constant * tint (the
-                            # "tint" name is misleading -- it is a multiplier,
-                            # not a separate hue). Without this, robot links
-                            # rendered as light gray when the source had tint
-                            # near zero (intended near-black).
-                            tint_inp = shader.GetInput("diffuse_tint")
-                            tint = (1.0, 1.0, 1.0)
-                            if tint_inp:
-                                tv = tint_inp.Get()
-                                if tv is not None and hasattr(tv, "__len__") and len(tv) >= 3:
-                                    tint = (tv[0], tv[1], tv[2])
-                            return np.array(
-                                [value[0] * tint[0], value[1] * tint[1], value[2] * tint[2], 1.0],
-                                dtype=np.float32,
-                            )
+                    value = None
+                    for name in _MDL_COLOR_INPUTS:
+                        value = _input_value(shader.GetInput(name))
+                        if value is not None:
+                            break
+                    if value is not None and hasattr(value, "__len__") and len(value) >= 3:
+                        # OmniPBR rendered diffuse is constant * tint (the
+                        # "tint" name is misleading -- it is a multiplier,
+                        # not a separate hue). Without this, robot links
+                        # rendered as light gray when the source had tint
+                        # near zero (intended near-black).
+                        tint = (1.0, 1.0, 1.0)
+                        tv = _input_value(shader.GetInput("diffuse_tint"))
+                        if tv is not None and hasattr(tv, "__len__") and len(tv) >= 3:
+                            tint = (tv[0], tv[1], tv[2])
+                        return np.array(
+                            [value[0] * tint[0], value[1] * tint[1], value[2] * tint[2], 1.0],
+                            dtype=np.float32,
+                        )
 
                 elif tag == "preview" and shader is not None:
-                    inp = shader.GetInput("diffuseColor")
-                    if inp:
-                        connections, _invalid = inp.GetConnectedSources()
-                        if not connections:
-                            value = inp.Get()
-                            if value is not None and hasattr(value, "__len__") and len(value) >= 3:
-                                return np.array([value[0], value[1], value[2], 1.0], dtype=np.float32)
+                    value = _input_value(shader.GetInput("diffuseColor"))
+                    if value is not None and hasattr(value, "__len__") and len(value) >= 3:
+                        return np.array([value[0], value[1], value[2], 1.0], dtype=np.float32)
 
                 else:
                     for child in material.GetPrim().GetChildren():
@@ -942,20 +1134,15 @@ def combine_geometries(geometries: list[SingleGeometry]) -> MadronaGeometry:
 
         # Handle textures with deduplication
         if geom.texture is not None:
-            # Create hash from texture dimensions and a sample of pixel data
+            # Hash the full pixel content: a dims + corner-pixel key collided for
+            # distinct same-size textures (e.g. black-padded atlases), so geoms got
+            # another mesh's texture.
             tex_hash = (
                 geom.texture.width,
                 geom.texture.height,
-                (
-                    geom.texture.pixels[0, 0].tobytes()
-                    if geom.texture.pixels.size > 0
-                    else b""
-                ),
-                (
-                    geom.texture.pixels[-1, -1].tobytes()
-                    if geom.texture.pixels.size > 0
-                    else b""
-                ),
+                hashlib.blake2b(
+                    np.ascontiguousarray(geom.texture.pixels).tobytes(), digest_size=16
+                ).digest(),
             )
 
             if tex_hash in texture_hash_to_id:

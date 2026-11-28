@@ -69,7 +69,9 @@ def walk_static_meshes(
       - UsdGeom.Imageable visibility is "invisible"
       - UsdGeom.Imageable purpose is in `skip_purposes`
       - prim has UsdPhysics.ArticulationRootAPI applied
-    Within a non-pruned subtree, any UsdGeom.Mesh prim is recorded.
+    Within a non-pruned subtree, any UsdGeom.Mesh prim is recorded, including meshes
+    inside instanceable prims (walked as instance proxies; their prototypes are not
+    under env_root_path, so a plain PrimRange skipped them).
     Records are returned in stage traversal order.
 
     Pose math: pos/quat come from UsdGeom.Xformable.ComputeLocalToWorldTransform(0)
@@ -82,7 +84,9 @@ def walk_static_meshes(
     time = Usd.TimeCode.Default()
     records: list[StaticMeshRecord] = []
 
-    prim_range = iter(Usd.PrimRange(root_prim))
+    prim_range = iter(
+        Usd.PrimRange(root_prim, Usd.TraverseInstanceProxies(Usd.PrimDefaultPredicate))
+    )
     for prim in prim_range:
         path = prim.GetPath()
 

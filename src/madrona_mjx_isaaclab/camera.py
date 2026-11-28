@@ -609,9 +609,14 @@ class MadronaTiledCamera(SensorBase):
 
         # Texture coordinates
         if len(geometry.uvs) > 0:
-            # Flip V coordinate (1 - v) to match Madrona's texture sampling convention
+            # USD v points up; Madrona textures are stored top row first. The
+            # rasterizer samples the uploaded uv as is (batch_draw_rgb.hlsl), so
+            # it needs (u, 1 - v). The raytracer already samples (u, 1 - v)
+            # itself (bvh_raycast.cpp tex2D), so it gets the USD uv unflipped;
+            # flipping for it too mirrored the DexCube atlas (wrong top face).
             uvs_flipped = geometry.uvs.copy()
-            uvs_flipped[:, 1] = 1.0 - uvs_flipped[:, 1]
+            if getattr(self.cfg, "use_rasterizer", True):
+                uvs_flipped[:, 1] = 1.0 - uvs_flipped[:, 1]
             mesh_texcoords = np.ascontiguousarray(uvs_flipped, dtype=np.float32)
             mesh_texcoord_num = []
             for i in range(num_meshes):

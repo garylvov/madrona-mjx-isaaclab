@@ -132,6 +132,25 @@ Notes:
 - Bring your own `jax` and `mujoco >= 3.3.3` (plus Isaac Lab if you use the
   `madrona_mjx_isaaclab` adapter).
 
+## Build from source inside an existing env
+
+To compile against the env that will import the package (for example an Isaac Sim
+env on python 3.11, CUDA 12.8 and jax<0.6, which needs no 3.12 build), run cmake
+from that env with its conda sysroot, then install editable:
+
+```bash
+mkdir -p build && cd build
+cmake .. -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_SYSROOT="$CONDA_PREFIX/x86_64-conda-linux-gnu/sysroot"
+make -j"$(nproc)"
+cd .. && pip install -e .
+```
+
+gigastrap does this from its `gsi` pixi env (`doit utils:build-madrona-mjx`),
+with this repo as the submodule `third_party/madrona-mjx-isaaclab`.
+
+Adapter internals, debug notes and troubleshooting: [docs/ISAACLAB_ADAPTER.md](docs/ISAACLAB_ADAPTER.md).
+
 ## License
 
 MIT, same as upstream (see [LICENSE](LICENSE)).

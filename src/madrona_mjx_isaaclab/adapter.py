@@ -632,9 +632,8 @@ class SceneToMadronaAdapter:
                     proto_prim, apply_world_scale=world_scale
                 )
                 if geom is not None:
-                    # Make marker semi-transparent green so it's clearly visible as goal
-                    geom.color = np.array([0.0, 0.8, 0.0, 0.7], dtype=np.float32)
-
+                    # Keep the prototype's texture and colour: PhysX renders the
+                    # goal marker as the opaque textured DexCube.
                     self._geom_mappings.append(
                         GeomMapping(
                             asset_type="marker",
@@ -672,7 +671,6 @@ class SceneToMadronaAdapter:
         geometries: list[SingleGeometry] = []
         for template in object_geometries:
             geom = self._copy_geometry(template)
-            geom.color = np.array([0.0, 0.8, 0.0, 0.7], dtype=np.float32)
             self._geom_mappings.append(
                 GeomMapping(
                     asset_type="marker",

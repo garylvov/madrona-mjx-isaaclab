@@ -53,6 +53,18 @@ These used to live in `gigastrap/patches/` and were applied by the
 file never existed in the repo (the apply was `|| true`-silenced); there is nothing
 to absorb.
 
+## Isaac Lab adapter (`src/madrona_mjx_isaaclab/`)
+
+This is the one home of the Isaac Lab camera adapter; gigastrap no longer carries
+its own copy and imports `madrona_mjx_isaaclab` from this repo (submodule
+`third_party/madrona-mjx-isaaclab`, built from source in its `gsi` env).
+Synced on 2026-11-28 to gigastrap's `madrona-textures` branch (4b5a7f15):
+materials are classified by authored inputs before `info:id` (DexCube textures),
+the uv V flip is raster-only (the raytracer flips itself), and the goal marker
+keeps its texture (no green override). `usd_chain.py` and `mesh_decimation/`
+match gigastrap's `gigastrap.lab.kinematics.usd_chain` and
+`gigastrap.utils.mesh_decimation`. Details: [docs/ISAACLAB_ADAPTER.md](docs/ISAACLAB_ADAPTER.md).
+
 ## Build-time network fetches (longevity risk)
 
 `external/madrona/external/madrona-deps` and `madrona-toolchain` FetchContent

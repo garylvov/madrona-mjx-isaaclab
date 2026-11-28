@@ -282,6 +282,18 @@ class MeshGeometryAdapter(GeometryAdapter):
                 return "unknown"
             id_attr = shader.GetPrim().GetAttribute("info:id")
             shader_id = id_attr.Get() if id_attr else None
+            # Classify by authored inputs before info:id: Isaac's DexCube
+            # (dex_cube_instanceable.usd, DexMaterial) is tagged
+            # info:id=UsdPreviewSurface but authors OmniPBR inputs
+            # (diffuse_texture, diffuse_color_constant) and no diffuseColor.
+            # Tagging it "preview" dropped its texture and colour (cube rendered
+            # flat grey in Madrona).
+            input_names = {inp.GetBaseName() for inp in shader.GetInputs()}
+            if "diffuseColor" not in input_names and input_names & {
+                "diffuse_texture",
+                "diffuse_color_constant",
+            }:
+                return "mdl"
             if shader_id == "UsdPreviewSurface":
                 return "preview"
             # MDL surfaces typically have info:mdl:sourceAsset set; the
